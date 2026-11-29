@@ -113,6 +113,22 @@
 
 (menu-bar-mode -1)
 (tool-bar-mode -1)
+(add-to-list 'initial-frame-alist '(tool-bar-lines . 0))
+(add-to-list 'default-frame-alist '(tool-bar-lines . 0))
+
+(defun my-hide-tool-bar (&optional frame)
+  "Hide the tool bar in FRAME, or the selected frame when FRAME is nil."
+  (let ((frame (or frame (selected-frame))))
+    ;; macOS can show its native toolbar even when tool-bar-lines is zero.
+    ;; Force a state change so the native toolbar is actually hidden.
+    (when (eq (framep frame) 'ns)
+      (set-frame-parameter frame 'tool-bar-lines 1))
+    (set-frame-parameter frame 'tool-bar-lines 0)))
+
+(add-hook 'window-setup-hook #'my-hide-tool-bar)
+(add-hook 'after-make-frame-functions #'my-hide-tool-bar)
+(mapc #'my-hide-tool-bar (frame-list))
+
 (scroll-bar-mode -1)
 (setq-default mode-line-format nil)
 
