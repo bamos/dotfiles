@@ -18,6 +18,19 @@ git submodule update --init --recursive
 `bootstrap.sh` creates the symlinks in your home directory and bootstraps
 additional programs.
 
+## Hammerspoon app focus
+
+**Option-A** silently enables focus mode, hiding other apps and centering the
+current window at 75% of the display's available width and 90% of its height.
+It follows app switches and new windows; pressing the shortcut again reapplies
+the layout and keeps focus mode enabled.
+
+Dragging a window to another display centers it there after release. Dragging
+within the same display silently turns focus mode off and leaves the window
+where you placed it. Customize `.hammerspoon/focus_mode.lua` and reload
+Hammerspoon to apply changes. Enable Accessibility access for Hammerspoon in
+macOS System Settings.
+
 ## Org clipboard paste
 
 In graphical Emacs, Command-V and Evil `p`/`P` preserve links from copied

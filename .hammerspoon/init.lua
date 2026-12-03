@@ -263,3 +263,6 @@ end
 
 hs.hotkey.bind(mash, 'up', function() bumpVol(5) end)
 hs.hotkey.bind(mash, 'down', function() bumpVol(-5) end)
+
+-- Option-A: focus the current app and enable automatic focus mode.
+focusMode = require("focus_mode")
