@@ -1,7 +1,8 @@
 -- On-demand app isolation. Windows remain freely movable between hotkey presses.
 local M = {}
 local modifiers = {"alt"}
-local widthFraction, heightFraction = 0.75, 0.90
+local widthFraction, heightFraction = 0.825, 1.0
+local resizeBorder = 8
 local automatic, switchTimer, moveTimer = false, nil, nil
 local windowScreens = {}
 local movementFilter
@@ -82,9 +83,11 @@ local function finishDrag(drag)
     if not window:id() or not window:isStandard() or window:isFullScreen() then return end
     local screen, frame = window:screen(), window:frame()
     if not screen or frame.w <= 0 or frame.h <= 0 then return end
-    if screen:id() ~= drag.screenID then
+    local resized = frame.w ~= drag.frame.w or frame.h ~= drag.frame.h
+    -- Moving to a smaller display can resize the window without an edge drag.
+    if screen:id() ~= drag.screenID and not (drag.resizing and resized) then
       positionWindow(window)
-    elseif frame.x ~= drag.frame.x or frame.y ~= drag.frame.y then
+    elseif resized or frame.x ~= drag.frame.x or frame.y ~= drag.frame.y then
       M.stopAutomatic()
     end
   end)
@@ -111,11 +114,14 @@ local function trackDrag(event)
     end
     local frame = window:frame()
     local point = drag.point
-    if point.x < frame.x or point.x > frame.x + frame.w
-        or point.y < frame.y or point.y > frame.y + frame.h then
+    -- macOS also lets users grab the resize border just outside the frame.
+    if point.x < frame.x - resizeBorder or point.x > frame.x + frame.w + resizeBorder
+        or point.y < frame.y - resizeBorder or point.y > frame.y + frame.h + resizeBorder then
       activeDrag = nil
       return
     end
+    drag.resizing = point.x <= frame.x + resizeBorder or point.x >= frame.x + frame.w - resizeBorder
+      or point.y <= frame.y + resizeBorder or point.y >= frame.y + frame.h - resizeBorder
     drag.window, drag.frame, drag.screenID = window, frame, screen:id()
     finishDrag(drag)
   end)
