@@ -20,16 +20,17 @@ additional programs.
 
 ## Hammerspoon app focus
 
-**Option-A** silently enables focus mode, hiding other apps and centering the
-current window at 82.5% of the display's available width and its full available
-height. It follows app switches and new windows; pressing the shortcut again
-reapplies the layout and keeps focus mode enabled.
+**Option-A** silently enables focus mode on the current window's display,
+centering it at 82.5% of the available width and full available height. It follows
+app and window switches there, hiding other apps unless they have visible windows
+on another display. Those apps stay visible on both displays.
+Pressing the shortcut again selects the current display and reapplies the layout.
 
-Dragging a window to another display centers it there after release. Resizing
-a window or dragging it within the same display silently turns focus mode off
-and keeps your chosen size and position. Customize `.hammerspoon/focus_mode.lua`
-and reload Hammerspoon to apply changes. Enable Accessibility access for
-Hammerspoon in macOS System Settings.
+Moving or resizing windows on other displays leaves focus mode alone. On the
+focused display, resizing or dragging within that display silently exits focus
+mode; dragging to another display centers the window there after release.
+Customize `.hammerspoon/focus_mode.lua` and reload Hammerspoon to apply changes.
+Enable Accessibility access for Hammerspoon in macOS System Settings.
 
 ## Org clipboard paste
 

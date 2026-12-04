@@ -4,6 +4,7 @@ local modifiers = {"alt"}
 local widthFraction, heightFraction = 0.825, 1.0
 local resizeBorder = 8
 local automatic, switchTimer, moveTimer = false, nil, nil
+local focusScreenID
 local windowScreens = {}
 local movementFilter
 local dragTap, dragTimer, activeDrag
@@ -56,12 +57,30 @@ local function applyFocus()
       or not window:isStandard() or window:application():pid() ~= app:pid() then
     return false
   end
+  local screen = window:screen()
+  if not screen then return false end
+  -- Automatic focus stays on the display selected with Option-A.
+  if screen:id() ~= focusScreenID then return true end
 
   positionWindow(window)
 
   for _, other in ipairs(hs.application.runningApplications()) do
     if other:pid() ~= app:pid() and other:kind() == 1 and not other:isHidden() then
-      other:hide()
+      local onFocusScreen, onOtherScreen = false, false
+      for _, otherWindow in ipairs(other:allWindows()) do
+        if otherWindow:isVisible() then
+          local otherScreen, frame = otherWindow:screen(), otherWindow:frame()
+          if otherScreen and frame.w > 0 and frame.h > 0 then
+            if otherScreen:id() == focusScreenID then
+              onFocusScreen = true
+            else
+              onOtherScreen = true
+            end
+          end
+        end
+      end
+      -- Hiding an app hides all its windows, including those on other displays.
+      if onFocusScreen and not onOtherScreen then other:hide() end
     end
   end
   return true
@@ -108,7 +127,7 @@ local function trackDrag(event)
     if not automatic or activeDrag ~= drag then return end
     local window = hs.window.focusedWindow()
     local screen = window and window:screen()
-    if not window or not window:isStandard() or not screen then
+    if not window or not window:isStandard() or not screen or screen:id() ~= focusScreenID then
       activeDrag = nil
       return
     end
@@ -141,7 +160,7 @@ local function finishScreenMove(id)
     end
     local screen = window:screen()
     if screen and windowScreens[id] and screen:id() ~= windowScreens[id] then
-      positionWindow(window)
+      if screen:id() == focusScreenID then applyFocus() else positionWindow(window) end
     end
   end)
 end
@@ -152,6 +171,7 @@ local function windowMoved(window)
   if not focused or window:id() ~= focused:id() then return end
   local id, screen = window:id(), window:screen()
   if not id or not screen then return end
+  if screen:id() ~= focusScreenID and windowScreens[id] ~= focusScreenID then return end
   if not windowScreens[id] then
     rememberScreen(window)
   elseif screen:id() ~= windowScreens[id] then
@@ -188,10 +208,18 @@ end
 
 local function windowCreated(window)
   if not automatic or not window:isStandard() then return end
+  local screen = window:screen()
+  if not screen or screen:id() ~= focusScreenID then return end
   local app, id = window:application(), window:id()
   if app and id and app:kind() == 1 then
     attemptSwitch(app:pid(), 8, id)
   end
+end
+
+local function windowFocused(window)
+  rememberScreen(window)
+  -- Switching between two windows of one app does not activate the app again.
+  windowCreated(window)
 end
 
 local watcher = hs.application.watcher.new(function(_, event, app)
@@ -210,12 +238,19 @@ function M.stopAutomatic()
   if dragTap then dragTap:stop() end
   if movementFilter then movementFilter:unsubscribeAll() end
   windowScreens = {}
+  focusScreenID = nil
   -- Leave windows and app visibility alone when stopping automatic mode.
 end
 
 function M.focus()
   cancelPendingSwitch()
   cancelPendingDrag()
+  local window = hs.window.focusedWindow()
+  local app = hs.application.frontmostApplication()
+  local screen = window and window:screen()
+  if not app or app:kind() ~= 1 or not window or not window:isStandard()
+      or not screen or window:application():pid() ~= app:pid() then return false end
+  focusScreenID = screen:id()
   return applyFocus()
 end
 
@@ -224,7 +259,7 @@ function M.enableAutomatic()
   if not automatic then
     automatic = true
     movementFilter = movementFilter or hs.window.filter.new()
-    movementFilter:subscribe(hs.window.filter.windowFocused, rememberScreen)
+    movementFilter:subscribe(hs.window.filter.windowFocused, windowFocused)
     movementFilter:subscribe(hs.window.filter.windowMoved, windowMoved)
     movementFilter:subscribe(hs.window.filter.windowCreated, windowCreated)
     dragTap = dragTap or hs.eventtap.new({
