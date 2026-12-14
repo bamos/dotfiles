@@ -6,14 +6,26 @@ local resizeBorder = 8
 local automatic, switchTimer, moveTimer = false, nil, nil
 local focusScreenID
 local windowScreens = {}
+local hiddenByFocus = {}
+local splitTimer, lastSplit
 local movementFilter
 local dragTap, dragTimer, activeDrag
+
+-- Keep focus order even while automatic mode is off or has hidden the last app.
+local recentWindows = hs.window.filter.new():setDefaultFilter({
+  currentSpace = true, allowRoles = "*",
+}):resume()
 
 local function cancelPendingSwitch()
   if switchTimer then
     switchTimer:stop()
     switchTimer = nil
   end
+end
+
+local function cancelPendingSplit()
+  if splitTimer then splitTimer:stop() end
+  splitTimer = nil
 end
 
 local function cancelPendingMove()
@@ -67,12 +79,16 @@ local function applyFocus()
   for _, other in ipairs(hs.application.runningApplications()) do
     if other:pid() ~= app:pid() and other:kind() == 1 and not other:isHidden() then
       local onFocusScreen, onOtherScreen = false, false
+      local standardWindows = {}
       for _, otherWindow in ipairs(other:allWindows()) do
         if otherWindow:isVisible() then
           local otherScreen, frame = otherWindow:screen(), otherWindow:frame()
           if otherScreen and frame.w > 0 and frame.h > 0 then
             if otherScreen:id() == focusScreenID then
               onFocusScreen = true
+              -- Some apps report their standard windows as dialogs while hidden.
+              local id = otherWindow:id()
+              if id and otherWindow:isStandard() then standardWindows[id] = true end
             else
               onOtherScreen = true
             end
@@ -80,7 +96,11 @@ local function applyFocus()
         end
       end
       -- Hiding an app hides all its windows, including those on other displays.
-      if onFocusScreen and not onOtherScreen then other:hide() end
+      if onFocusScreen and not onOtherScreen then
+        -- hide() can return false before macOS finishes hiding the app.
+        hiddenByFocus[other:pid()] = standardWindows
+        other:hide()
+      end
     end
   end
   return true
@@ -223,8 +243,10 @@ local function windowFocused(window)
 end
 
 local watcher = hs.application.watcher.new(function(_, event, app)
-  if automatic and app
-      and event == hs.application.watcher.activated then
+  if not automatic or not app then return end
+  if event == hs.application.watcher.unhidden then
+    hiddenByFocus[app:pid()] = nil
+  elseif event == hs.application.watcher.activated then
     attemptSwitch(app:pid(), 8)
   end
 end)
@@ -232,17 +254,20 @@ end)
 function M.stopAutomatic()
   automatic = false
   watcher:stop()
+  cancelPendingSplit()
   cancelPendingSwitch()
   cancelPendingMove()
   cancelPendingDrag()
   if dragTap then dragTap:stop() end
   if movementFilter then movementFilter:unsubscribeAll() end
   windowScreens = {}
+  hiddenByFocus = {}
   focusScreenID = nil
   -- Leave windows and app visibility alone when stopping automatic mode.
 end
 
 function M.focus()
+  cancelPendingSplit()
   cancelPendingSwitch()
   cancelPendingDrag()
   local window = hs.window.focusedWindow()
@@ -251,6 +276,7 @@ function M.focus()
   if not app or app:kind() ~= 1 or not window or not window:isStandard()
       or not screen or window:application():pid() ~= app:pid() then return false end
   focusScreenID = screen:id()
+  if lastSplit and lastSplit.screen == focusScreenID then lastSplit = nil end
   return applyFocus()
 end
 
@@ -275,8 +301,193 @@ function M.status()
   return automatic and "automatic" or "manual"
 end
 
+local function canSplit(window)
+  local app = window and window:application()
+  if not app or app:kind() ~= 1 or not window:id()
+      or window:isMinimized() or window:isFullScreen() then return false end
+  if not app:isHidden() then return window:isStandard() end
+  local hidden = hiddenByFocus[app:pid()]
+  return hidden and hidden[window:id()]
+end
+
+local function availableOn(window, screen)
+  local otherScreen = window:screen()
+  if not otherScreen or otherScreen:id() ~= screen:id() then return false end
+  if not window:application():isHidden() then return true end
+
+  -- The filter treats hidden windows as belonging to every Space.
+  local space = hs.spaces.activeSpaceOnScreen(screen)
+  for _, id in ipairs(hs.spaces.windowSpaces(window) or {}) do
+    if id == space then return true end
+  end
+  return false
+end
+
+local function splitSide(split, id)
+  for _, side in ipairs({"left", "right"}) do
+    local member = split[side]
+    while member do
+      if member == id then return side end
+      member = split.underneath[member]
+    end
+  end
+end
+
+-- Some apps keep closed windows in the filter with an empty frame and never
+-- send a destroy event. Look for the window underneath on the next use.
+local function splitPair(split, windows)
+  local byID, pair = {}, {}
+  for _, window in ipairs(windows) do
+    local id = window:id()
+    if id then byID[id] = window end
+  end
+  for _, side in ipairs({"left", "right"}) do
+    local id = split[side]
+    while split.underneath[id] and (not byID[id] or byID[id]:frame().w == 0) do
+      local closed = id
+      id = split.underneath[closed]
+      split.underneath[closed] = nil
+    end
+    split[side] = id
+    local window = byID[id]
+    if not window or not window:isVisible() or not canSplit(window) then return end
+    local screen = window:screen()
+    if not screen or screen:id() ~= split.screen then return end
+    pair[side] = window
+  end
+  return pair
+end
+
+local function previousWindow(current, screen)
+  local windows = recentWindows:getWindows(hs.window.filter.sortByFocusedLast)
+  -- After opening a window, the previous focus is the window underneath it.
+  -- Option-S should still flip the two windows that are now side by side.
+  local side = lastSplit and splitSide(lastSplit, current:id())
+  if side then
+    local pair = splitPair(lastSplit, windows)
+    if pair then return side == "left" and pair.right or pair.left end
+  end
+  for _, window in ipairs(windows) do
+    if window:id() ~= current:id() and canSplit(window) and availableOn(window, screen) then
+      return window
+    end
+  end
+end
+
+local function arrangeSplit(current, previous, screen)
+  -- Cancel pending focus callbacks before they can undo the split.
+  if screen:id() == focusScreenID then M.stopAutomatic() end
+
+  -- A new pair starts with the focused window on the left. For the same
+  -- pair, move the left window to the right regardless of which has focus.
+  local left, right = current, previous
+  if lastSplit and lastSplit.screen == screen:id()
+      and lastSplit.left == current:id() and lastSplit.right == previous:id() then
+    left, right = previous, current
+  end
+
+  local f = screen:frame()
+  local half = math.floor(f.w / 2)
+  left:setFrame({x = f.x, y = f.y, w = half, h = f.h}, 0)
+
+  -- Respect app minimum widths. Anchor the outside edges even if the two
+  -- minimum widths add up to more than the display can fit.
+  local divider = math.min(f.w - 1, math.max(half, left:frame().w))
+  right:setFrame({x = f.x + divider, y = f.y, w = f.w - divider, h = f.h}, 0)
+  local width = right:frame().w
+  if width > f.w - divider then
+    local remaining = math.max(0, f.w - width)
+    right:setFrame({x = f.x + remaining, y = f.y, w = width, h = f.h}, 0)
+    if remaining > 0 and remaining < half then
+      left:setFrame({x = f.x, y = f.y, w = remaining, h = f.h}, 0)
+    end
+  end
+  lastSplit = {
+    screen = screen:id(), left = left:id(), right = right:id(),
+    active = current:id() == left:id() and "left" or "right",
+    underneath = {},
+  }
+  previous:raise()
+  current:focus()
+end
+
+-- A new window is announced before the current-Space filter knows its Space.
+local splitEvents = hs.window.filter.new():setDefaultFilter({allowRoles = "*"})
+splitEvents:subscribe(hs.window.filter.windowFocused, function(window)
+  if not lastSplit then return end
+  local side = splitSide(lastSplit, window:id())
+  if side then lastSplit.active = side end
+end)
+
+splitEvents:subscribe(hs.window.filter.windowCreated, function(window)
+  local split, id = lastSplit, window:id()
+  if not split or not id or splitSide(split, id) or not window:isStandard() then return end
+
+  -- Wait for the app to focus and finish sizing the new window. Background
+  -- windows, dialogs and windows on other displays keep their own placement.
+  local attempts = 8
+  local function placeWhenFocused()
+    if lastSplit ~= split then return end
+    local focused = hs.window.focusedWindow()
+    if not focused or focused:id() ~= id then
+      attempts = attempts - 1
+      if attempts > 0 then hs.timer.doAfter(0.1, placeWhenFocused) end
+      return
+    end
+    local screen = focused:screen()
+    if not screen or screen:id() ~= split.screen or not canSplit(focused) then return end
+    local pair = splitPair(split, recentWindows:getWindows())
+    if not pair then return end
+    local side = split.active
+    local target = pair[side]:frame()
+    focused:setFrame(target, 0)
+    local width = focused:frame().w
+    if side == "right" and width > target.w then
+      local x = math.max(screen:frame().x, target.x + target.w - width)
+      focused:setFrame({x = x, y = target.y, w = width, h = target.h}, 0)
+    end
+    split.underneath[id] = split[side]
+    split[side] = id
+  end
+  hs.timer.doAfter(0.1, placeWhenFocused)
+end)
+
+function M.split()
+  cancelPendingSplit()
+  local current = hs.window.focusedWindow()
+  if not canSplit(current) then return false end
+  local screen = current:screen()
+  local previous = screen and previousWindow(current, screen)
+  if not previous then return false end
+
+  if previous:isVisible() then
+    arrangeSplit(current, previous, screen)
+  else
+    -- unhide() is asynchronous. Don't resize either window if the user moved on.
+    previous:application():unhide()
+    local attempts = 10
+    local function whenVisible()
+      splitTimer = nil
+      local focused = hs.window.focusedWindow()
+      if not focused or (focused:id() ~= current:id() and focused:id() ~= previous:id()) then return end
+      if previous:isVisible() and previous:isStandard() then
+        if canSplit(current) and canSplit(previous) and current:screen() == screen
+            and previous:screen() == screen then
+          arrangeSplit(current, previous, screen)
+        end
+      elseif attempts > 0 then
+        attempts = attempts - 1
+        splitTimer = hs.timer.doAfter(0.04, whenVisible)
+      end
+    end
+    whenVisible()
+  end
+  return true
+end
+
 M.hotkeys = {
   hs.hotkey.bind(modifiers, "a", M.enableAutomatic),
+  hs.hotkey.bind(modifiers, "s", M.split),
 }
 
 return M
