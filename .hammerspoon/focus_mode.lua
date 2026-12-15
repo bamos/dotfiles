@@ -7,7 +7,7 @@ local automatic, switchTimer, moveTimer = false, nil, nil
 local focusScreenID
 local windowScreens = {}
 local hiddenByFocus = {}
-local splitTimer, lastSplit
+local splitTimer, splitFocusTimer, lastSplit
 local movementFilter
 local dragTap, dragTimer, activeDrag
 
@@ -325,12 +325,22 @@ end
 
 local function splitSide(split, id)
   for _, side in ipairs({"left", "right"}) do
-    local member = split[side]
+    local member, above = split[side], nil
     while member do
-      if member == id then return side end
-      member = split.underneath[member]
+      if member == id then return side, above end
+      above, member = member, split.underneath[member]
     end
   end
+end
+
+local function splitWindowResized(split, window)
+  local size = split.sizes[window:id()]
+  if not size or not window:isVisible() then return false end
+  local frame = window:frame()
+  if frame.w <= 0 or frame.h <= 0 then return false end
+  if frame.w == size.w and frame.h == size.h then return false end
+  lastSplit = nil
+  return true
 end
 
 -- Some apps keep closed windows in the filter with an empty frame and never
@@ -364,14 +374,40 @@ local function previousWindow(current, screen)
   -- Option-S should still flip the two windows that are now side by side.
   local side = lastSplit and splitSide(lastSplit, current:id())
   if side then
-    local pair = splitPair(lastSplit, windows)
-    if pair then return side == "left" and pair.right or pair.left end
+    local split = lastSplit
+    local pair = splitPair(split, windows)
+    if pair and not splitWindowResized(split, pair.left)
+        and not splitWindowResized(split, pair.right) then
+      return side == "left" and pair.right or pair.left
+    end
   end
   for _, window in ipairs(windows) do
     if window:id() ~= current:id() and canSplit(window) and availableOn(window, screen) then
       return window
     end
   end
+end
+
+local function layoutSplit(split, left, right, screen)
+  local f = screen:frame()
+  local half = math.floor(f.w / 2)
+  left:setFrame({x = f.x, y = f.y, w = half, h = f.h}, 0)
+
+  -- Respect app minimum widths. Anchor the outside edges even if the two
+  -- minimum widths add up to more than the display can fit.
+  local divider = math.min(f.w - 1, math.max(half, left:frame().w))
+  right:setFrame({x = f.x + divider, y = f.y, w = f.w - divider, h = f.h}, 0)
+  local width = right:frame().w
+  local remaining = math.max(0, f.w - width)
+  if remaining ~= divider then
+    right:setFrame({x = f.x + remaining, y = f.y, w = width, h = f.h}, 0)
+    if remaining > 0 and remaining < divider then
+      left:setFrame({x = f.x, y = f.y, w = remaining, h = f.h}, 0)
+    end
+  end
+
+  -- Compare later move events with the sizes the apps actually accepted.
+  split.sizes = {[left:id()] = left:frame(), [right:id()] = right:frame()}
 end
 
 local function arrangeSplit(current, previous, screen)
@@ -386,70 +422,66 @@ local function arrangeSplit(current, previous, screen)
     left, right = previous, current
   end
 
-  local f = screen:frame()
-  local half = math.floor(f.w / 2)
-  left:setFrame({x = f.x, y = f.y, w = half, h = f.h}, 0)
-
-  -- Respect app minimum widths. Anchor the outside edges even if the two
-  -- minimum widths add up to more than the display can fit.
-  local divider = math.min(f.w - 1, math.max(half, left:frame().w))
-  right:setFrame({x = f.x + divider, y = f.y, w = f.w - divider, h = f.h}, 0)
-  local width = right:frame().w
-  if width > f.w - divider then
-    local remaining = math.max(0, f.w - width)
-    right:setFrame({x = f.x + remaining, y = f.y, w = width, h = f.h}, 0)
-    if remaining > 0 and remaining < half then
-      left:setFrame({x = f.x, y = f.y, w = remaining, h = f.h}, 0)
-    end
-  end
-  lastSplit = {
+  local split = {
     screen = screen:id(), left = left:id(), right = right:id(),
     active = current:id() == left:id() and "left" or "right",
     underneath = {},
   }
+  layoutSplit(split, left, right, screen)
+  lastSplit = split
   previous:raise()
   current:focus()
 end
 
--- A new window is announced before the current-Space filter knows its Space.
+-- Follow focus for both newly opened windows and windows that already exist.
 local splitEvents = hs.window.filter.new():setDefaultFilter({allowRoles = "*"})
-splitEvents:subscribe(hs.window.filter.windowFocused, function(window)
-  if not lastSplit then return end
-  local side = splitSide(lastSplit, window:id())
-  if side then lastSplit.active = side end
+splitEvents:subscribe(hs.window.filter.windowMoved, function(window)
+  if lastSplit then splitWindowResized(lastSplit, window) end
 end)
 
-splitEvents:subscribe(hs.window.filter.windowCreated, function(window)
+splitEvents:subscribe(hs.window.filter.windowFocused, function(window)
+  if splitFocusTimer then splitFocusTimer:stop() end
+  splitFocusTimer = nil
   local split, id = lastSplit, window:id()
-  if not split or not id or splitSide(split, id) or not window:isStandard() then return end
+  if not split or not id then return end
+  if split.left == id then split.active = "left" end
+  if split.right == id then split.active = "right" end
 
-  -- Wait for the app to focus and finish sizing the new window. Background
-  -- windows, dialogs and windows on other displays keep their own placement.
-  local attempts = 8
-  local function placeWhenFocused()
+  local function placeFocusedWindow()
+    splitFocusTimer = nil
     if lastSplit ~= split then return end
     local focused = hs.window.focusedWindow()
-    if not focused or focused:id() ~= id then
-      attempts = attempts - 1
-      if attempts > 0 then hs.timer.doAfter(0.1, placeWhenFocused) end
+    if not focused or focused:id() ~= id then return end
+    -- A click that focuses a window can also start a resize.
+    if hs.eventtap.checkMouseButtons().left then
+      splitFocusTimer = hs.timer.doAfter(0.1, placeFocusedWindow)
       return
     end
     local screen = focused:screen()
     if not screen or screen:id() ~= split.screen or not canSplit(focused) then return end
     local pair = splitPair(split, recentWindows:getWindows())
     if not pair then return end
-    local side = split.active
-    local target = pair[side]:frame()
-    focused:setFrame(target, 0)
-    local width = focused:frame().w
-    if side == "right" and width > target.w then
-      local x = math.max(screen:frame().x, target.x + target.w - width)
-      focused:setFrame({x = x, y = target.y, w = width, h = target.h}, 0)
+    -- Move events are debounced, so check sizes before a switch can reset them.
+    if splitWindowResized(split, pair.left) or splitWindowResized(split, pair.right) then return end
+
+    local side, above = splitSide(split, id)
+    side = side or split.active
+    split.active = side
+    if split[side] ~= id then
+      -- Promote a window already underneath this pane without duplicating it.
+      if above then split.underneath[above] = split.underneath[id] end
+      split.underneath[id] = split[side]
+      split[side], pair[side] = id, focused
+    elseif split.sizes[split.left] and split.sizes[split.right] then
+      return
     end
-    split.underneath[id] = split[side]
-    split[side] = id
+
+    layoutSplit(split, pair.left, pair.right, screen)
+    local opposite = side == "left" and pair.right or pair.left
+    opposite:raise()
+    focused:raise()
   end
-  hs.timer.doAfter(0.1, placeWhenFocused)
+  splitFocusTimer = hs.timer.doAfter(0.1, placeFocusedWindow)
 end)
 
 function M.split()
