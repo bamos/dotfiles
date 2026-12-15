@@ -388,32 +388,53 @@ local function previousWindow(current, screen)
   end
 end
 
-local function layoutSplit(split, left, right, screen)
-  local f = screen:frame()
-  local half = math.floor(f.w / 2)
-  left:setFrame({x = f.x, y = f.y, w = half, h = f.h}, 0)
+local function fitSplit(first, second, bounds, vertical)
+  local position, size = "x", "w"
+  if vertical then position, size = "y", "h" end
+  local span = bounds[size]
+  local function place(window, offset, length)
+    local frame = {x = bounds.x, y = bounds.y, w = bounds.w, h = bounds.h}
+    frame[position], frame[size] = bounds[position] + offset, length
+    window:setFrame(frame, 0)
+  end
 
-  -- Respect app minimum widths. Anchor the outside edges even if the two
-  -- minimum widths add up to more than the display can fit.
-  local divider = math.min(f.w - 1, math.max(half, left:frame().w))
-  right:setFrame({x = f.x + divider, y = f.y, w = f.w - divider, h = f.h}, 0)
-  local width = right:frame().w
-  local remaining = math.max(0, f.w - width)
+  local half = math.floor(span / 2)
+  place(first, 0, half)
+  local divider = math.min(span - 1, math.max(half, first:frame()[size]))
+  place(second, divider, span - divider)
+  local secondSize = second:frame()[size]
+  local remaining = span - secondSize
+  if remaining <= 0 then return end
   if remaining ~= divider then
-    right:setFrame({x = f.x + remaining, y = f.y, w = width, h = f.h}, 0)
-    if remaining > 0 and remaining < divider then
-      left:setFrame({x = f.x, y = f.y, w = remaining, h = f.h}, 0)
+    place(second, remaining, secondSize)
+    if remaining < divider then
+      place(first, 0, remaining)
     end
   end
 
-  -- Compare later move events with the sizes the apps actually accepted.
-  split.sizes = {[left:id()] = left:frame(), [right:id()] = right:frame()}
+  local firstFrame, secondFrame = first:frame(), second:frame()
+  local function fits(frame)
+    return frame.w > 0 and frame.h > 0
+      and frame.x >= bounds.x and frame.x + frame.w <= bounds.x + bounds.w
+      and frame.y >= bounds.y and frame.y + frame.h <= bounds.y + bounds.h
+  end
+  if fits(firstFrame) and fits(secondFrame)
+      and firstFrame[position] + firstFrame[size] <= secondFrame[position] then
+    return {[first:id()] = firstFrame, [second:id()] = secondFrame}
+  end
+end
+
+local function layoutSplit(left, right, screen)
+  local originalLeft, originalRight = left:frame(), right:frame()
+  local bounds = screen:frame()
+  -- Stack the panes if the apps' minimum widths exceed the display width.
+  local sizes = fitSplit(left, right, bounds, false) or fitSplit(left, right, bounds, true)
+  if sizes then return sizes end
+  left:setFrame(originalLeft, 0)
+  right:setFrame(originalRight, 0)
 end
 
 local function arrangeSplit(current, previous, screen)
-  -- Cancel pending focus callbacks before they can undo the split.
-  if screen:id() == focusScreenID then M.stopAutomatic() end
-
   -- A new pair starts with the focused window on the left. For the same
   -- pair, move the left window to the right regardless of which has focus.
   local left, right = current, previous
@@ -422,15 +443,19 @@ local function arrangeSplit(current, previous, screen)
     left, right = previous, current
   end
 
-  local split = {
+  local sizes = layoutSplit(left, right, screen)
+  if not sizes then return false end
+  -- Cancel pending focus callbacks before they can undo the split.
+  if screen:id() == focusScreenID then M.stopAutomatic() end
+
+  lastSplit = {
     screen = screen:id(), left = left:id(), right = right:id(),
     active = current:id() == left:id() and "left" or "right",
-    underneath = {},
+    underneath = {}, sizes = sizes,
   }
-  layoutSplit(split, left, right, screen)
-  lastSplit = split
   previous:raise()
   current:focus()
+  return true
 end
 
 -- Follow focus for both newly opened windows and windows that already exist.
@@ -467,16 +492,21 @@ splitEvents:subscribe(hs.window.filter.windowFocused, function(window)
     local side, above = splitSide(split, id)
     side = side or split.active
     split.active = side
+    if split[side] == id and split.sizes[split.left] and split.sizes[split.right] then
+      return
+    end
+
+    pair[side] = focused
+    local sizes = layoutSplit(pair.left, pair.right, screen)
+    if not sizes then return end
+    split.sizes = sizes
     if split[side] ~= id then
       -- Promote a window already underneath this pane without duplicating it.
       if above then split.underneath[above] = split.underneath[id] end
       split.underneath[id] = split[side]
-      split[side], pair[side] = id, focused
-    elseif split.sizes[split.left] and split.sizes[split.right] then
-      return
+      split[side] = id
     end
 
-    layoutSplit(split, pair.left, pair.right, screen)
     local opposite = side == "left" and pair.right or pair.left
     opposite:raise()
     focused:raise()
@@ -493,7 +523,7 @@ function M.split()
   if not previous then return false end
 
   if previous:isVisible() then
-    arrangeSplit(current, previous, screen)
+    return arrangeSplit(current, previous, screen)
   else
     -- unhide() is asynchronous. Don't resize either window if the user moved on.
     previous:application():unhide()
