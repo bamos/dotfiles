@@ -388,48 +388,42 @@ local function previousWindow(current, screen)
   end
 end
 
-local function fitSplit(first, second, bounds, vertical)
-  local position, size = "x", "w"
-  if vertical then position, size = "y", "h" end
-  local span = bounds[size]
-  local function place(window, offset, length)
-    local frame = {x = bounds.x, y = bounds.y, w = bounds.w, h = bounds.h}
-    frame[position], frame[size] = bounds[position] + offset, length
-    window:setFrame(frame, 0)
+local function fitSplit(left, right, bounds)
+  local function place(window, offset, width)
+    window:setFrame({x = bounds.x + offset, y = bounds.y, w = width, h = bounds.h}, 0)
   end
 
-  local half = math.floor(span / 2)
-  place(first, 0, half)
-  local divider = math.min(span - 1, math.max(half, first:frame()[size]))
-  place(second, divider, span - divider)
-  local secondSize = second:frame()[size]
-  local remaining = span - secondSize
+  local half = math.floor(bounds.w / 2)
+  place(left, 0, half)
+  local divider = math.min(bounds.w - 1, math.max(half, left:frame().w))
+  place(right, divider, bounds.w - divider)
+  local rightWidth = right:frame().w
+  local remaining = bounds.w - rightWidth
   if remaining <= 0 then return end
+  if remaining < divider then
+    place(left, 0, remaining)
+    if left:frame().w > remaining then return end
+  end
   if remaining ~= divider then
-    place(second, remaining, secondSize)
-    if remaining < divider then
-      place(first, 0, remaining)
-    end
+    place(right, remaining, rightWidth)
   end
 
-  local firstFrame, secondFrame = first:frame(), second:frame()
+  local leftFrame, rightFrame = left:frame(), right:frame()
   local function fits(frame)
     return frame.w > 0 and frame.h > 0
       and frame.x >= bounds.x and frame.x + frame.w <= bounds.x + bounds.w
       and frame.y >= bounds.y and frame.y + frame.h <= bounds.y + bounds.h
   end
-  if fits(firstFrame) and fits(secondFrame)
-      and firstFrame[position] + firstFrame[size] <= secondFrame[position] then
-    return {[first:id()] = firstFrame, [second:id()] = secondFrame}
+  if fits(leftFrame) and fits(rightFrame) and leftFrame.x + leftFrame.w <= rightFrame.x then
+    return {[left:id()] = leftFrame, [right:id()] = rightFrame}
   end
 end
 
 local function layoutSplit(left, right, screen)
   local originalLeft, originalRight = left:frame(), right:frame()
-  local bounds = screen:frame()
-  -- Stack the panes if the apps' minimum widths exceed the display width.
-  local sizes = fitSplit(left, right, bounds, false) or fitSplit(left, right, bounds, true)
+  local sizes = fitSplit(left, right, screen:frame())
   if sizes then return sizes end
+  -- Keep the existing split and the incoming window's normal placement.
   left:setFrame(originalLeft, 0)
   right:setFrame(originalRight, 0)
 end
@@ -491,7 +485,6 @@ splitEvents:subscribe(hs.window.filter.windowFocused, function(window)
 
     local side, above = splitSide(split, id)
     side = side or split.active
-    split.active = side
     if split[side] == id and split.sizes[split.left] and split.sizes[split.right] then
       return
     end
@@ -499,7 +492,7 @@ splitEvents:subscribe(hs.window.filter.windowFocused, function(window)
     pair[side] = focused
     local sizes = layoutSplit(pair.left, pair.right, screen)
     if not sizes then return end
-    split.sizes = sizes
+    split.active, split.sizes = side, sizes
     if split[side] ~= id then
       -- Promote a window already underneath this pane without duplicating it.
       if above then split.underneath[above] = split.underneath[id] end
